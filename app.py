@@ -11,78 +11,107 @@ st.set_page_config(
 )
 
 st.title("USD/JPY — International Finance Dashboard")
-st.caption("JPY per 1 USD | FRED data | Monthly frequency | US vs Japan")
+st.caption("JPY per 1 USD | FRED data | Annual frequency | US vs Japan")
 
-# Japan CPI series below is an index series (not an inflation-rate series).
-# FRED currently reports CPALTT01JPM661S only through Apr 2022; the app
-# displays the actual common data coverage and warns about this limitation.
+# All inflation inputs are annual World Bank CPI inflation series accessed
+# through FRED. CPI index levels are reconstructed by compounding annual
+# inflation rates from a common base year, so relative CPI ratios are usable
+# for a relative-PPP diagnostic.
 SERIES = {
     "spot": ["DEXJPUS"],
-    "cpi_us": ["CPIAUCSL"],
-    "cpi_jp": ["CPALTT01JPM661S", "JPNCPIALLMINMEI"],
+    "infl_us": ["FPCPITOTLZGUSA"],
+    "infl_jp": ["FPCPITOTLZGJPN"],
     "rate_us": ["IR3TIB01USM156N", "TB3MS"],
     "rate_jp": ["IR3TIB01JPM156N", "IRSTCI01JPM156N"],
 }
 
 LABELS = {
-    "spot": "USD/JPY spot (JPY per USD)",
-    "cpi_us": "US CPI (index)",
-    "cpi_jp": "Japan CPI (index)",
-    "rate_us": "US 3-month interest rate (%)",
-    "rate_jp": "Japan 3-month interest rate (%)",
+    "spot": "USD/JPY spot (annual average, JPY per USD)",
+    "cpi_us": "US CPI index (rebased)",
+    "cpi_jp": "Japan CPI index (rebased)",
+    "infl_us": "US CPI inflation (annual %)",
+    "infl_jp": "Japan CPI inflation (annual %)",
+    "rate_us": "US short-term interest rate (annual average, %)",
+    "rate_jp": "Japan short-term interest rate (annual average, %)",
 }
 
 def fetch_fred(series_id: str) -> pd.Series:
-    """Download one FRED series and return a clean numeric time series."""
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
     raw = pd.read_csv(url)
     if raw.empty or len(raw.columns) < 2:
-        raise ValueError(f"FRED returned no usable data for {series_id}")
-
-    date_col = raw.columns[0]
-    value_col = raw.columns[1]
-    dates = pd.to_datetime(raw[date_col], errors="coerce")
-    values = pd.to_numeric(raw[value_col], errors="coerce")
-    series = pd.Series(values.to_numpy(), index=dates, name=series_id)
-    series = series[~series.index.isna()].dropna().sort_index()
-    if series.empty:
+        raise ValueError(f"FRED returned no usable observations for {series_id}")
+    dates = pd.to_datetime(raw.iloc[:, 0], errors="coerce")
+    values = pd.to_numeric(raw.iloc[:, 1], errors="coerce")
+    s = pd.Series(values.to_numpy(), index=dates, name=series_id)
+    s = s[~s.index.isna()].dropna().sort_index()
+    if s.empty:
         raise ValueError(f"No numeric observations found for {series_id}")
-    return series
+    return s
 
+def annual_average(series: pd.Series) -> pd.Series:
+    """Convert daily/monthly series into calendar-year arithmetic averages."""
+    return series.resample("YS").mean()
 
-@st.cache_data(ttl=86400, show_spinner="Downloading FRED data...")
-def load_fred_data():
-    monthly = {}
-    selected_ids = {}
+@st.cache_data(ttl=86400, show_spinner="Downloading annual FRED data...")
+def load_data():
+    selected = {}
     failures = {}
+    series = {}
 
     for key, candidates in SERIES.items():
-        for series_id in candidates:
+        for sid in candidates:
             try:
-                s = fetch_fred(series_id)
-                # Convert daily/weekly observations to month-start averages;
-                # monthly CPI and interest-rate observations remain monthly.
-                s = s.resample("MS").mean()
-                if s.dropna().empty:
-                    raise ValueError("No usable monthly observations")
-                monthly[key] = s.rename(key)
-                selected_ids[key] = series_id
+                s = fetch_fred(sid)
+                if key in ("spot", "rate_us", "rate_jp"):
+                    s = annual_average(s)
+                else:
+                    # World Bank inflation series is already annual.
+                    s.index = pd.to_datetime(s.index).to_period("Y").to_timestamp()
+                s.name = key
+                series[key] = s
+                selected[key] = sid
                 break
             except Exception as exc:
-                failures[series_id] = str(exc)
-
-        if key not in monthly:
+                failures[sid] = str(exc)
+        if key not in series:
             raise RuntimeError(
-                f"Could not load {key}. Tried {candidates}. Errors: {failures}"
+                f"Unable to load {key}. Tried {candidates}. Errors: {failures}"
             )
 
-    # Keep the common dates so every comparison uses the same observations.
-    data = pd.concat(monthly.values(), axis=1, join="inner").dropna()
-    data.index.name = "date"
-    if data.empty:
-        raise RuntimeError("The selected FRED series have no common observations.")
-    return data, selected_ids
+    raw = pd.concat(series.values(), axis=1, join="inner").dropna()
+    raw.index.name = "year"
+    if raw.empty:
+        raise RuntimeError("The FRED series have no common annual observations.")
 
+    # Reconstruct comparable CPI index levels from annual CPI inflation rates.
+    # Set 2015 = 100 where available; otherwise use the first common year.
+    inflation = raw[["infl_us", "infl_jp"]].copy()
+    base_year = 2015 if 2015 in inflation.index.year else inflation.index.year.min()
+    base_date = pd.Timestamp(year=int(base_year), month=1, day=1)
+
+    # Reconstruct CPI level recursively from percentage inflation.
+    cpi_us = pd.Series(index=inflation.index, dtype=float)
+    cpi_jp = pd.Series(index=inflation.index, dtype=float)
+    cpi_us.loc[base_date] = 100.0
+    cpi_jp.loc[base_date] = 100.0
+
+    dates = list(inflation.index)
+    base_pos = dates.index(base_date)
+
+    for i in range(base_pos + 1, len(dates)):
+        prev, cur = dates[i - 1], dates[i]
+        cpi_us.loc[cur] = cpi_us.loc[prev] * (1 + inflation.loc[cur, "infl_us"] / 100)
+        cpi_jp.loc[cur] = cpi_jp.loc[prev] * (1 + inflation.loc[cur, "infl_jp"] / 100)
+
+    for i in range(base_pos - 1, -1, -1):
+        cur, nxt = dates[i], dates[i + 1]
+        cpi_us.loc[cur] = cpi_us.loc[nxt] / (1 + inflation.loc[nxt, "infl_us"] / 100)
+        cpi_jp.loc[cur] = cpi_jp.loc[nxt] / (1 + inflation.loc[nxt, "infl_jp"] / 100)
+
+    raw["cpi_us"] = cpi_us
+    raw["cpi_jp"] = cpi_jp
+    raw = raw.dropna()
+    return raw, selected, base_year
 
 with st.sidebar:
     st.header("Dashboard controls")
@@ -90,347 +119,264 @@ with st.sidebar:
     st.write("Quote: **JPY per 1 USD**")
     st.caption("A rising USD/JPY means the US dollar strengthens and the yen weakens.")
     if st.button("Refresh FRED data"):
-        load_fred_data.clear()
+        load_data.clear()
         st.rerun()
 
 try:
-    raw_df, used_ids = load_fred_data()
+    data, used_ids, cpi_base_year = load_data()
 except Exception as exc:
-    st.error("The app could not retrieve a complete dataset from FRED.")
-    st.write("Check the Streamlit Cloud logs and confirm that the app has internet access.")
+    st.error("The dashboard could not retrieve a complete annual dataset from FRED.")
     st.exception(exc)
     st.stop()
 
-# Keep the latest ten years of common observations.
-latest_common = raw_df.index.max()
-df = raw_df.loc[raw_df.index >= latest_common - pd.DateOffset(years=10)].copy()
-
-# Derived variables.
-df["infl_us"] = df["cpi_us"].pct_change(12) * 100
-df["infl_jp"] = df["cpi_jp"].pct_change(12) * 100
+# The common annual sample is determined by all five FRED inputs.
+df = data.copy()
 df["infl_diff_jp_us"] = df["infl_jp"] - df["infl_us"]
-df["rate_diff_jp_us"] = df["rate_jp"] - df["rate_us"]  # Japan minus US, percentage points
-df["spot_change_1m"] = df["spot"].pct_change() * 100
-df["spot_change_12m"] = df["spot"].pct_change(12) * 100
-df["spot_change_next_12m"] = (df["spot"].shift(-12) / df["spot"] - 1) * 100
+df["rate_diff_jp_us"] = df["rate_jp"] - df["rate_us"]
+df["spot_change_1y"] = df["spot"].pct_change() * 100
+df["spot_change_next_1y"] = (df["spot"].shift(-1) / df["spot"] - 1) * 100
+
+latest_year = int(df.index.year.max())
+first_year = int(df.index.year.min())
 
 st.caption(
-    f"Common data coverage: {df.index.min():%b %Y} – {df.index.max():%b %Y} "
-    f"| {len(df):,} monthly observations"
+    f"Common annual data coverage: {first_year}–{latest_year} "
+    f"| {len(df):,} annual observations"
+)
+st.info(
+    "Frequency: annual. Daily USD/JPY and monthly interest-rate observations are "
+    "converted to calendar-year averages. US and Japan CPI inflation inputs are "
+    "annual FRED series sourced from the World Bank. Their inflation rates are "
+    "compounded to reconstruct rebased CPI index levels for relative PPP. "
+    "The latest common year is determined by the availability of every input series."
 )
 
-# Warn when the Japan CPI source is materially older than the FX data.
-cpi_jp_last = fetch_fred(used_ids["cpi_jp"]).index.max()
-spot_last = fetch_fred(used_ids["spot"]).index.max()
-if (spot_last - cpi_jp_last).days > 180:
-    st.warning(
-        f"Data limitation: the selected Japan CPI series ({used_ids['cpi_jp']}) "
-        f"currently ends at {cpi_jp_last:%b %Y}, while the USD/JPY series has "
-        f"observations through {spot_last:%b %Y}. The dashboard therefore uses "
-        "the latest common month for all five variables. Do not describe the "
-        "charts as current through the latest FX observation."
-    )
-
-# Export both the downloaded source variables and calculated analysis variables.
+# Download all source inputs and calculated variables.
 export_cols = [
-    "spot", "cpi_us", "cpi_jp", "rate_us", "rate_jp",
-    "infl_us", "infl_jp", "infl_diff_jp_us", "rate_diff_jp_us",
-    "spot_change_1m", "spot_change_12m", "spot_change_next_12m",
+    "spot", "infl_us", "infl_jp", "rate_us", "rate_jp",
+    "cpi_us", "cpi_jp", "infl_diff_jp_us", "rate_diff_jp_us",
+    "spot_change_1y", "spot_change_next_1y",
 ]
-export_df = df[export_cols].rename(columns=LABELS)
+export = df[export_cols].rename(columns=LABELS)
 st.download_button(
-    "Download compiled dataset (CSV)",
-    data=export_df.to_csv(index=True).encode("utf-8"),
-    file_name="usd_jpy_fred_dataset.csv",
+    "Download compiled annual dataset (CSV)",
+    data=export.to_csv(index=True).encode("utf-8"),
+    file_name="usd_jpy_fred_annual_dataset.csv",
     mime="text/csv",
 )
-st.caption(
-    "CSV includes the five FRED input series and the derived variables used in the analysis."
-)
+st.caption("The CSV includes FRED inputs, reconstructed CPI indices and derived analysis variables.")
 
 tab1, tab2, tab3 = st.tabs([
     "PPP & Currency Misalignment",
-    "Interest Parity & Carry",
+    "Interest Rate Parity & Carry",
     "International Fisher Effect",
 ])
 
-# ---------------------------------------------------------------------
-# TAB 1 — RELATIVE PURCHASING POWER PARITY
-# ---------------------------------------------------------------------
+# TAB 1 — RELATIVE PPP
 with tab1:
-    st.subheader("Actual spot rate vs relative-PPP implied spot rate")
-    date_labels = df.index.strftime("%Y-%m").tolist()
+    st.subheader("Actual annual-average spot rate vs relative-PPP implied spot rate")
+    year_labels = df.index.year.astype(str).tolist()
     left, right = st.columns(2)
-    base_month = left.selectbox(
-        "PPP base month (assumed equilibrium)",
-        date_labels,
-        index=0,
-        key="base_month",
+    base_year_label = left.selectbox(
+        "PPP base year (assumed equilibrium)",
+        year_labels,
+        index=year_labels.index("2015") if "2015" in year_labels else 0,
     )
-    tolerance = right.slider(
-        "Fair-value tolerance (%)", 1, 20, 5, key="ppp_tol"
-    )
+    tolerance = right.slider("Fair-value tolerance (%)", 1, 20, 5)
 
-    base_row = df.loc[df.index.strftime("%Y-%m") == base_month].iloc[0]
+    base_date = pd.Timestamp(f"{base_year_label}-01-01")
+    base = df.loc[base_date]
     df["ppp_spot"] = (
-        base_row["spot"]
-        * (df["cpi_jp"] / base_row["cpi_jp"])
-        / (df["cpi_us"] / base_row["cpi_us"])
+        base["spot"]
+        * (df["cpi_jp"] / base["cpi_jp"])
+        / (df["cpi_us"] / base["cpi_us"])
     )
     df["misalignment_pct"] = (df["spot"] / df["ppp_spot"] - 1) * 100
-
-    last = df.iloc[-1]
-    mis = float(last["misalignment_pct"])
+    latest = df.iloc[-1]
+    mis = float(latest["misalignment_pct"])
 
     if mis > tolerance:
         status = "JPY undervalued"
-        msg = (
+        st.error(
             f"JPY is estimated to be undervalued by {mis:.2f}% relative to "
-            "the selected relative-PPP base period."
+            f"the {base_year_label} relative-PPP base year."
         )
-        st.error(msg)
     elif mis < -tolerance:
         status = "JPY overvalued"
-        msg = (
+        st.warning(
             f"JPY is estimated to be overvalued by {abs(mis):.2f}% relative "
-            "to the selected relative-PPP base period."
+            f"to the {base_year_label} relative-PPP base year."
         )
-        st.warning(msg)
     else:
         status = "Within tolerance"
-        msg = (
+        st.success(
             f"JPY is within the ±{tolerance}% PPP tolerance band "
             f"({mis:+.2f}% misalignment)."
         )
-        st.success(msg)
 
-    st.metric("Latest PPP status", status, delta=f"{mis:+.2f}% misalignment")
-
-    ppp_fig = go.Figure()
-    ppp_fig.add_trace(go.Scatter(
-        x=df.index, y=df["spot"], name="Actual spot", line=dict(width=2)
-    ))
-    ppp_fig.add_trace(go.Scatter(
-        x=df.index, y=df["ppp_spot"], name="PPP-implied spot",
-        line=dict(dash="dash", width=2)
-    ))
-    ppp_fig.update_layout(
-        yaxis_title="JPY per USD", xaxis_title="Date",
-        height=430, hovermode="x unified"
+    st.metric(
+        f"Latest PPP status ({latest_year})",
+        status,
+        delta=f"{mis:+.2f}% misalignment",
     )
-    st.plotly_chart(ppp_fig, use_container_width=True)
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df["spot"], name="Actual annual-average spot",
+        mode="lines+markers",
+    ))
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df["ppp_spot"], name="PPP-implied spot",
+        line=dict(dash="dash"), mode="lines",
+    ))
+    fig.update_layout(
+        xaxis_title="Year", yaxis_title="JPY per USD",
+        height=430, hovermode="x unified",
+    )
+    st.plotly_chart(fig, use_container_width=True)
 
     mis_fig = go.Figure(go.Bar(
         x=df.index, y=df["misalignment_pct"], name="PPP misalignment"
     ))
-    mis_fig.add_hline(
-        y=tolerance, line_dash="dash", annotation_text="Upper tolerance"
-    )
-    mis_fig.add_hline(
-        y=-tolerance, line_dash="dash", annotation_text="Lower tolerance"
-    )
-    mis_fig.update_layout(yaxis_title="Misalignment (%)", height=300)
+    mis_fig.add_hline(y=tolerance, line_dash="dash", annotation_text="Upper tolerance")
+    mis_fig.add_hline(y=-tolerance, line_dash="dash", annotation_text="Lower tolerance")
+    mis_fig.update_layout(xaxis_title="Year", yaxis_title="Misalignment (%)", height=300)
     st.plotly_chart(mis_fig, use_container_width=True)
 
     st.caption(
-        "For a JPY-per-USD quote, positive misalignment (actual spot above "
-        "PPP-implied spot) indicates yen undervaluation; negative misalignment "
-        "indicates yen overvaluation. The result depends on the selected base month."
+        "For a JPY-per-USD quotation, actual spot above PPP-implied spot indicates "
+        "yen undervaluation; actual spot below PPP-implied spot indicates yen overvaluation. "
+        "PPP is relative to the selected base year, not an absolute fair-value estimate."
     )
 
-# ---------------------------------------------------------------------
-# TAB 2 — INTEREST RATE PARITY AND CARRY TRADE
-# ---------------------------------------------------------------------
+# TAB 2 — INTEREST PARITY & CARRY
 with tab2:
-    st.subheader("Interest-rate differentials, exchange-rate movement and carry")
+    st.subheader("Annual interest-rate differentials, exchange-rate movement and carry")
     st.caption(
-        "Carry convention: borrow JPY, invest in USD, unhedged. Monthly returns "
-        "are approximated using the annualised short-term yield differential "
-        "divided by 12 plus the monthly percentage change in USD/JPY."
+        "Carry convention: borrow JPY and invest in USD, unhedged. Approximate "
+        "annual return = US short-term rate − Japan short-term rate + annual "
+        "percentage change in JPY per USD."
     )
 
-    # Approximate monthly unhedged return in percent.
-    # Positive USD/JPY change means USD appreciation against JPY.
-    df["carry_return_1m"] = (
-        (df["rate_us"] - df["rate_jp"]) / 12
-        + df["spot_change_1m"]
+    df["carry_return_1y"] = (
+        df["rate_us"] - df["rate_jp"] + df["spot_change_1y"]
     )
+    carry = df.dropna(subset=["carry_return_1y"]).copy()
 
-    carry_data = df.dropna(subset=["carry_return_1m"]).copy()
-
-    if len(carry_data) < 3:
-        st.warning("Not enough observations to calculate carry metrics.")
+    if len(carry) < 3:
+        st.warning("Not enough annual observations to calculate carry metrics.")
     else:
-        avg_monthly = carry_data["carry_return_1m"].mean()
-        positive_months = (carry_data["carry_return_1m"] > 0).mean() * 100
-        monthly_vol = carry_data["carry_return_1m"].std()
-        mean_vol = (
-            avg_monthly / monthly_vol
-            if monthly_vol and np.isfinite(monthly_vol)
-            else np.nan
+        avg = carry["carry_return_1y"].mean()
+        positive = (carry["carry_return_1y"] > 0).mean() * 100
+        vol = carry["carry_return_1y"].std()
+        mean_vol = avg / vol if vol and np.isfinite(vol) else np.nan
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Average annual carry return", f"{avg:.2f}%")
+        c2.metric("Positive-return years", f"{positive:.1f}%")
+        c3.metric(
+            "Mean / standard deviation",
+            f"{mean_vol:.2f}" if np.isfinite(mean_vol) else "N/A",
         )
 
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Average monthly carry return", f"{avg_monthly:.3f}%")
-        m2.metric("Positive-return months", f"{positive_months:.1f}%")
-        m3.metric(
-            "Monthly mean / standard deviation",
-            f"{mean_vol:.2f}" if np.isfinite(mean_vol) else "N/A"
-        )
-
-        # Plot interest-rate differential against annual FX change.
-        chart_data = df.dropna(
-            subset=["rate_diff_jp_us", "spot_change_12m"]
-        ).copy()
-        parity_fig = make_subplots(specs=[[{"secondary_y": True}]])
-        parity_fig.add_trace(
+        plot_data = df.dropna(subset=["rate_diff_jp_us", "spot_change_1y"])
+        fig2 = make_subplots(specs=[[{"secondary_y": True}]])
+        fig2.add_trace(
             go.Scatter(
-                x=chart_data.index,
-                y=chart_data["rate_diff_jp_us"],
-                name="Rate differential (Japan − US, pp)",
-                mode="lines",
+                x=plot_data.index, y=plot_data["rate_diff_jp_us"],
+                name="Interest differential (Japan − US, pp)",
+                mode="lines+markers",
             ),
             secondary_y=False,
         )
-        parity_fig.add_trace(
+        fig2.add_trace(
             go.Bar(
-                x=chart_data.index,
-                y=chart_data["spot_change_12m"],
-                name="Annual USD/JPY change (%)",
-                opacity=0.4,
+                x=plot_data.index, y=plot_data["spot_change_1y"],
+                name="Annual USD/JPY change (%)", opacity=0.4,
             ),
             secondary_y=True,
         )
-        parity_fig.update_layout(height=430, hovermode="x unified")
-        parity_fig.update_yaxes(
-            title_text="Interest-rate differential (percentage points)",
-            secondary_y=False,
+        fig2.update_layout(height=430, hovermode="x unified")
+        fig2.update_yaxes(
+            title_text="Interest differential (percentage points)", secondary_y=False
         )
-        parity_fig.update_yaxes(
-            title_text="12-month USD/JPY change (%)",
-            secondary_y=True,
+        fig2.update_yaxes(
+            title_text="Annual USD/JPY change (%)", secondary_y=True
         )
-        st.plotly_chart(parity_fig, use_container_width=True)
+        st.plotly_chart(fig2, use_container_width=True)
 
-        # Non-overlapping monthly compounding: no overlapping 12-month returns.
-        carry_data["carry_index"] = (
-            (1 + carry_data["carry_return_1m"] / 100).cumprod() * 100
+        carry["carry_index"] = (
+            (1 + carry["carry_return_1y"] / 100).cumprod() * 100
         )
         carry_fig = go.Figure(go.Scatter(
-            x=carry_data.index,
-            y=carry_data["carry_index"],
-            mode="lines",
-            name="Uncovered carry profitability index",
+            x=carry.index, y=carry["carry_index"],
+            name="Uncovered carry profitability index", mode="lines+markers",
         ))
         carry_fig.update_layout(
-            yaxis_title="Index (initial = 100)", height=330,
-            xaxis_title="Date"
+            xaxis_title="Year", yaxis_title="Index (initial = 100)", height=330
         )
         st.plotly_chart(carry_fig, use_container_width=True)
 
-        # UIP sign convention:
-        # S = JPY per USD; JPY is the domestic currency in this quotation.
-        # UIP implies ΔS/S ≈ i_JP - i_US, so the benchmark slope is +1.
-        uip_data = df.dropna(
-            subset=["rate_diff_jp_us", "spot_change_next_12m"]
-        ).copy()
-        if len(uip_data) >= 3 and uip_data["rate_diff_jp_us"].nunique() > 1:
+        # UIP convention: S = JPY per USD. Under UIP, ΔS/S ≈ i_JP − i_US.
+        uip = df.dropna(subset=["rate_diff_jp_us", "spot_change_next_1y"])
+        if len(uip) >= 3 and uip["rate_diff_jp_us"].nunique() > 1:
             slope, intercept = np.polyfit(
-                uip_data["rate_diff_jp_us"],
-                uip_data["spot_change_next_12m"],
-                1,
+                uip["rate_diff_jp_us"], uip["spot_change_next_1y"], 1
             )
             st.metric(
                 "UIP regression slope",
                 f"{slope:.2f}",
-                help=(
-                    "Regression of next-12-month USD/JPY percentage change "
-                    "on Japan-minus-US interest-rate differential. For this "
-                    "quotation and differential definition, the UIP benchmark "
-                    "slope is approximately +1."
-                ),
+                help="Regresses next-year USD/JPY change on Japan-minus-US rate differential. Approximate UIP benchmark = +1.",
             )
             if abs(slope - 1) < 0.25:
-                st.success(
-                    "The estimated slope is near the UIP benchmark of +1. "
-                    "This is suggestive evidence, not proof, of UIP."
-                )
+                st.success("Estimated slope is near the UIP benchmark of +1. This is suggestive, not proof, of UIP.")
             else:
                 st.warning(
-                    "The estimated slope differs from the UIP benchmark of +1. "
-                    "This may reflect risk premia, expectations errors, sample "
-                    "limitations or other market frictions."
+                    "Estimated slope differs from the UIP benchmark of +1. "
+                    "Risk premia, expectations errors and sample limitations may matter."
                 )
 
     st.info(
-        "CIP (covered interest parity) is not empirically tested here because "
-        "the dataset does not contain matched-maturity forward USD/JPY quotes. "
-        "The carry index is an uncovered, approximate return illustration, "
-        "not a covered arbitrage return or guaranteed profit."
+        "CIP is not directly tested because matched-maturity forward USD/JPY quotes "
+        "are not included. The carry calculation is an approximate uncovered "
+        "return illustration, not a covered arbitrage return or guaranteed profit."
     )
 
-# ---------------------------------------------------------------------
 # TAB 3 — INTERNATIONAL FISHER EFFECT
-# ---------------------------------------------------------------------
 with tab3:
-    st.subheader("Inflation differential vs nominal interest-rate differential")
-    fisher_data = df.dropna(
-        subset=["infl_diff_jp_us", "rate_diff_jp_us"]
-    ).copy()
+    st.subheader("Annual inflation differential vs nominal interest-rate differential")
+    fisher = df.dropna(subset=["infl_diff_jp_us", "rate_diff_jp_us"]).copy()
 
-    if (
-        len(fisher_data) < 3
-        or fisher_data["infl_diff_jp_us"].nunique() < 2
-    ):
-        st.warning(
-            "Not enough variation or observations to estimate the Fisher relationship."
-        )
+    if len(fisher) < 3 or fisher["infl_diff_jp_us"].nunique() < 2:
+        st.warning("Not enough annual variation or observations to estimate the Fisher relationship.")
     else:
         slope, intercept = np.polyfit(
-            fisher_data["infl_diff_jp_us"],
-            fisher_data["rate_diff_jp_us"],
-            1,
+            fisher["infl_diff_jp_us"], fisher["rate_diff_jp_us"], 1
         )
-        corr = fisher_data["infl_diff_jp_us"].corr(
-            fisher_data["rate_diff_jp_us"]
-        )
-        x_grid = np.linspace(
-            fisher_data["infl_diff_jp_us"].min(),
-            fisher_data["infl_diff_jp_us"].max(),
-            100,
-        )
+        corr = fisher["infl_diff_jp_us"].corr(fisher["rate_diff_jp_us"])
+        x = np.linspace(fisher["infl_diff_jp_us"].min(), fisher["infl_diff_jp_us"].max(), 100)
 
-        fisher_fig = go.Figure()
-        fisher_fig.add_trace(go.Scatter(
-            x=fisher_data["infl_diff_jp_us"],
-            y=fisher_data["rate_diff_jp_us"],
-            mode="markers",
-            name="Monthly observations",
-            text=fisher_data.index.strftime("%Y-%m"),
-            hovertemplate=(
-                "Month=%{text}<br>Inflation diff=%{x:.2f} pp"
-                "<br>Rate diff=%{y:.2f} pp<extra></extra>"
-            ),
+        fig3 = go.Figure()
+        fig3.add_trace(go.Scatter(
+            x=fisher["infl_diff_jp_us"], y=fisher["rate_diff_jp_us"],
+            mode="markers", name="Annual observations",
+            text=fisher.index.year.astype(str),
+            hovertemplate="Year=%{text}<br>Inflation diff=%{x:.2f} pp<br>Rate diff=%{y:.2f} pp<extra></extra>",
         ))
-        fisher_fig.add_trace(go.Scatter(
-            x=x_grid,
-            y=intercept + slope * x_grid,
-            mode="lines",
+        fig3.add_trace(go.Scatter(
+            x=x, y=intercept + slope * x, mode="lines",
             name=f"OLS fit (slope {slope:.2f})",
         ))
-        fisher_fig.add_trace(go.Scatter(
-            x=x_grid,
-            y=x_grid,
-            mode="lines",
-            name="IFE benchmark (slope 1)",
+        fig3.add_trace(go.Scatter(
+            x=x, y=x, mode="lines", name="IFE benchmark (slope 1)",
             line=dict(dash="dash"),
         ))
-        fisher_fig.update_layout(
+        fig3.update_layout(
             xaxis_title="Inflation differential (Japan − US, pp)",
             yaxis_title="Nominal interest differential (Japan − US, pp)",
             height=430,
         )
-        st.plotly_chart(fisher_fig, use_container_width=True)
+        st.plotly_chart(fig3, use_container_width=True)
 
         a, b, c = st.columns(3)
         a.metric("Regression slope (IFE benchmark = 1)", f"{slope:.2f}")
@@ -438,71 +384,58 @@ with tab3:
         c.metric("Correlation", f"{corr:.2f}")
 
         if abs(slope - 1) < 0.25 and corr > 0.5:
-            st.success(
-                "The sample relationship is broadly consistent with the IFE "
-                "benchmark under the dashboard's slope/correlation rule."
-            )
+            st.success("The annual sample relationship is broadly consistent with the IFE benchmark under the dashboard's slope/correlation rule.")
         else:
             st.warning(
-                "The sample relationship differs from the IFE benchmark. "
-                "Actual year-over-year inflation is used as a proxy for expected inflation."
+                "The annual sample relationship differs from the IFE benchmark. "
+                "Actual CPI inflation is used as a proxy for expected inflation."
             )
 
-        dual_fig = make_subplots(specs=[[{"secondary_y": True}]])
-        dual_fig.add_trace(
+        dual = make_subplots(specs=[[{"secondary_y": True}]])
+        dual.add_trace(
             go.Scatter(
-                x=fisher_data.index,
-                y=fisher_data["infl_diff_jp_us"],
-                name="Inflation differential (Japan − US)",
-                mode="lines",
+                x=fisher.index, y=fisher["infl_diff_jp_us"],
+                name="Inflation differential (Japan − US)", mode="lines+markers",
             ),
             secondary_y=False,
         )
-        dual_fig.add_trace(
+        dual.add_trace(
             go.Scatter(
-                x=fisher_data.index,
-                y=fisher_data["rate_diff_jp_us"],
-                name="Interest-rate differential (Japan − US)",
-                mode="lines",
+                x=fisher.index, y=fisher["rate_diff_jp_us"],
+                name="Interest differential (Japan − US)", mode="lines+markers",
             ),
             secondary_y=True,
         )
-        dual_fig.update_layout(height=350, hovermode="x unified")
-        dual_fig.update_yaxes(
-            title_text="Inflation differential (pp)", secondary_y=False
-        )
-        dual_fig.update_yaxes(
-            title_text="Interest-rate differential (pp)", secondary_y=True
-        )
-        st.plotly_chart(dual_fig, use_container_width=True)
+        dual.update_layout(height=350, hovermode="x unified")
+        dual.update_yaxes(title_text="Inflation differential (pp)", secondary_y=False)
+        dual.update_yaxes(title_text="Interest-rate differential (pp)", secondary_y=True)
+        st.plotly_chart(dual, use_container_width=True)
 
     st.caption(
-        "Expected inflation is not directly observed. Year-over-year CPI inflation "
+        "Expected inflation is not directly observed. Annual actual CPI inflation "
         "is used as a proxy, so this is a diagnostic rather than a definitive IFE test."
     )
 
 with st.expander("FRED source mapping and IDs used by this run"):
     source_rows = []
-    for key, series_id in used_ids.items():
+    for key, sid in used_ids.items():
         source_rows.append({
-            "Variable": LABELS[key],
-            "FRED Series ID": series_id,
-            "FRED page": f"https://fred.stlouisfed.org/series/{series_id}",
+            "Variable": key,
+            "FRED Series ID": sid,
+            "FRED page": f"https://fred.stlouisfed.org/series/{sid}",
         })
-    st.dataframe(
-        pd.DataFrame(source_rows),
-        hide_index=True,
-        use_container_width=True,
-    )
+    st.dataframe(pd.DataFrame(source_rows), hide_index=True, use_container_width=True)
 
 with st.expander("Definitions and methodological cautions"):
     st.markdown("""
-    - **Relative PPP:** a base-period-relative price-level comparison, not an absolute PPP estimate.
-    - **PPP misalignment:** (actual spot / PPP-implied spot − 1) × 100.
-    - **Carry return:** approximate monthly unhedged return = (US rate − Japan rate) / 12 + monthly USD/JPY percentage change.
-    - **UIP diagnostic:** next-12-month USD/JPY percentage change is regressed on the Japan-minus-US interest-rate differential; the theoretical slope is approximately +1 under this quotation.
-    - **CIP:** matched-maturity forward exchange-rate quotes are required for an empirical covered-parity test; they are not included here.
-    - **IFE diagnostic:** actual year-over-year CPI inflation is used in place of expected inflation.
-    - **Data coverage:** all five input series are restricted to their common observation dates. The Japan CPI FRED series may be older than the FX and interest-rate series.
-    - **Carry index:** compounds sequential monthly approximate returns; it is not a risk-free or guaranteed investment return.
+    - **Frequency:** annual. Daily spot observations and monthly interest rates are averaged by calendar year.
+    - **Relative PPP:** annual CPI inflation rates are compounded to reconstruct CPI index levels, rebased to 2015 = 100 where possible.
+    - **PPP misalignment:** (actual annual-average spot / PPP-implied spot − 1) × 100.
+    - **Carry return:** approximate annual unhedged return = US annual-average short-term rate − Japan annual-average short-term rate + annual USD/JPY percentage change.
+    - **UIP diagnostic:** next-year USD/JPY percentage change is regressed on Japan-minus-US interest-rate differential; approximate theoretical slope = +1 for this quotation.
+    - **CIP:** matched-maturity forward exchange-rate quotes are required for an empirical covered-parity test; not included.
+    - **IFE diagnostic:** actual annual CPI inflation is used instead of expected inflation.
+    - **CPI reconstruction:** reconstructed CPI indices preserve cumulative inflation-rate changes, but are not independently observed official CPI index levels.
+    - **Carry index:** compounds annual approximate returns; it is not a risk-free or guaranteed investment return.
     """)
+
